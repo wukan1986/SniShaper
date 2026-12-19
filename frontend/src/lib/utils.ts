@@ -4,6 +4,25 @@ export function formatSpeed(bytes: number) {
   return `${Math.round(bytes / (1024 * 1024))} MB/s`;
 }
 
+/** Byte count to human-readable string.
+ *  Default: decimal units up to TB with 2 decimals (Subscription display).
+ *  binary=true: KiB/MiB/GiB with 1 decimal + non-finite guard (Connections display).
+ *  Both legacy outputs are kept exactly; the flag only selects which one. */
+export function formatBytes(bytes: number, binary = false): string {
+  if (binary) {
+    if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+    const units = ['B', 'KiB', 'MiB', 'GiB'];
+    let v = bytes;
+    let i = 0;
+    while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+    return `${v >= 100 ? v.toFixed(0) : v.toFixed(1)} ${units[i]}`;
+  }
+  if (bytes <= 0) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  const i = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
+  return `${(bytes / Math.pow(1024, i)).toFixed(i === 0 ? 0 : 2)} ${units[i]}`;
+}
+
 export function parseLatencyMs(latency: unknown) {
   if (typeof latency === 'number') return latency;
   if (typeof latency !== 'string') return 0;
@@ -71,4 +90,20 @@ export function splitListInput(value: string) {
 
 export function joinListInput(items: string[] | undefined) {
   return (items || []).join('\n');
+}
+
+export function ipEntryAddress(entry: unknown): string {
+  return String(entry ?? '').split('#')[0].trim();
+}
+
+export function uniqueIPEntries(entries: unknown[] | undefined): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const entry of entries || []) {
+    const address = ipEntryAddress(entry);
+    if (!address || seen.has(address)) continue;
+    seen.add(address);
+    result.push(String(entry).trim());
+  }
+  return result;
 }

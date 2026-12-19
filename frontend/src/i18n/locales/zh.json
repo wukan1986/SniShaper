@@ -108,7 +108,7 @@
     },
     "s5": {
       "title": "安装证书",
-      "text": "MITM、QUIC 等模式需要根证书。未安装时主页会自动弹出安装提示；这里可以查看和管理已安装的证书。"
+      "text": "MITM、QUIC 等模式需要根证书。在下方证书区域点击「重置证书」即可生成并静默安装（全程无弹窗）；这里可以查看和管理已安装的证书。"
     },
     "s6": {
       "title": "TUN 模式",
@@ -172,15 +172,6 @@
     "cert_not_installed": "未安装根证书",
     "path_pending": "路径待定",
     "conn_info": "连接信息",
-    "install_cert": {
-      "title": "安装根证书",
-      "subtitle": "需安装证书以启用绕过功能",
-      "security_alert": "系统安全提示",
-      "security_desc": "安装时 Windows 会弹出安全警告确认窗，请点击“是”以继续完成配置。",
-      "installing": "正在安装...",
-      "install_now": "立即安装证书",
-      "remind_later": "稍后提醒我"
-    },
     "notifications": {
       "tun_not_running": "TUN 未进入运行态",
       "tun_updated": "TUN 状态已更新",
@@ -354,6 +345,8 @@
       "process_placeholder": "例如: telegram.exe, discord.exe（留空对所有应用生效）",
       "process_hint": "仅对列表内进程的连接生效（逗号分隔，不区分大小写）。进程规则优先级高于域名规则；无法识别进程时该规则不生效。域名留空表示该进程的所有目标。",
       "upstream": "上游服务器 (Upstream)",
+      "upstreams": "上游 IP 列表 (Upstreams)",
+      "upstreams_placeholder": "每行或逗号分隔的 IP / IP:端口；留空则由 DNS 解析",
       "upstream_placeholder": "留空直连，或填写 1.2.3.4:443",
       "dns_policy": "DNS 解析策略",
       "ech_auto": "自动",
@@ -379,6 +372,18 @@
       "placeholder_suffixes": "每行一个后缀，例如\n.github.com\n.cloudfront.net",
       "placeholder_spki": "每行一个 Base64 指纹",
       "placeholder_mapped": "例如: github-com.mapped",
+      "sni_policy": "SNI 策略",
+      "sni_fake_hint": "SNI 策略为“伪装 SNI”时使用的域名。",
+      "sni_policy_default": "默认",
+      "sni_policy_default_desc": "不指定 SNI 策略，由后端决定",
+      "sni_policy_none": "不修改",
+      "sni_policy_none_desc": "保持客户端原始 SNI，不做改写",
+      "sni_policy_original": "原始 SNI",
+      "sni_policy_original_desc": "使用目标域名的原始 SNI",
+      "sni_policy_fake": "伪装 SNI",
+      "sni_policy_fake_desc": "使用下方填写的伪装 SNI",
+      "sni_policy_upstream": "上游 SNI",
+      "sni_policy_upstream_desc": "沿用上游连接中的 SNI",
       "manual_ech": "手动配置 ECH",
       "domain_filter": "搜索域名 / IP…",
       "domain_filter_empty": "无匹配项",
@@ -522,6 +527,11 @@
     "col_state": "状态",
     "state_active": "活动",
     "copy_detail": "复制连接详情",
+    "actions": "操作",
+    "close": "关闭连接",
+    "close_aria": "关闭连接 {host}",
+    "close_success": "连接已关闭",
+    "close_failed": "关闭连接失败",
     "age_seconds": "{s} 秒",
     "age_minutes": "{m} 分钟",
     "age_hours": "{h} 小时"
@@ -618,7 +628,9 @@
       "appearance": "语言与主题",
       "startup": "启动与后台",
       "logs": "日志管理",
-      "tun": "TUN 虚拟网卡"
+      "tun": "TUN 虚拟网卡",
+      "main": "常规设置",
+      "ip_pools": "IP 池"
     },
     "language": {
       "title": "界面语言",
@@ -695,7 +707,8 @@
       "subtitle": "为不同 CDN 手动维护命名的优选 IP 池，规则编辑页可按名称选用",
       "empty": "暂无自定义优选池，使用下方表单添加",
       "name_label": "池名称",
-      "ips_label": "IP/优选域名列表（逗号/空格/换行分隔，支持 ip:端口）",
+      "ips_label": "IP/优选域名列表（每行一条，支持 ip:端口 与 #备注）",
+      "ips_placeholder": "13.226.69.219:8443# 备注1\n[2606:4700::1111]:443# 备注2",
       "url_label": "订阅链接（纯文本 IP/域名列表，可选）",
       "add": "添加",
       "added": "优选池 {name} 已添加",
@@ -706,7 +719,22 @@
       "duplicate_name": "已存在同名优选池",
       "fetch_now": "立即拉取",
       "fetched": "优选池 {name} 已按订阅链接更新",
-      "url_saved": "优选池 {name} 的订阅链接已保存"
+      "url_saved": "优选池 {name} 的订阅链接已保存",
+      "test": "检测",
+      "test_aria": "检测优选池 {name}",
+      "testing": "检测中…",
+      "test_started": "已触发优选池 {name} 的健康检测",
+      "stats_title": "健康状态（按后端顺序）",
+      "stats_empty": "暂无检测数据",
+      "failures": "{count} 次失败",
+      "select_aria": "选择 {address}",
+      "copy_selected": "复制选中",
+      "copy_selected_aria": "复制优选池 {name} 中选中的条目",
+      "delete_selected": "删除选中",
+      "delete_selected_aria": "删除优选池 {name} 中选中的条目",
+      "delete_selected_done": "已从优选池 {name} 删除 {count} 个条目",
+      "copy_success": "已复制选中条目到剪贴板",
+      "copy_failed": "复制失败"
     },
     "logs": {
       "title": "日志文件",
@@ -722,6 +750,14 @@
       "updated": "设置已更新",
       "port_invalid": "请输入 1-65535 范围内的有效端口",
       "address_invalid": "请输入有效的 IP 地址（IPv4/IPv6），或留空"
+    },
+    "default_page": {
+      "title": "默认启动页面",
+      "desc": "启动应用时默认打开的页面。"
+    },
+    "rules_default_group": {
+      "title": "规则页默认分组",
+      "desc": "分流规则页首次打开时默认显示的分组。"
     },
     "theme": {
       "label": "配色方案",
@@ -961,6 +997,16 @@
   },
   "modal": {
     "close_dialog": "关闭对话框"
+  },
+  "downloads": {
+    "title": "下载任务",
+    "origin_update": "应用更新",
+    "started": "已开始下载",
+    "cancel": "取消下载",
+    "cancelled": "已取消",
+    "failed": "下载失败",
+    "done": "已完成",
+    "remaining": "剩余 {time}"
   },
   "toast": {
     "close_notification": "关闭提示"

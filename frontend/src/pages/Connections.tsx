@@ -1,10 +1,12 @@
 import React, { useState, useEffect, useCallback, useDeferredValue } from 'react';
-import { Link, Search, Copy } from '../lib/icons';
-import { GetActiveConnections } from '../api/bindings';
+import { Link, Search, Copy, Stop } from '../lib/icons';
+import { GetActiveConnections, CloseConnection } from '../api/bindings';
+import { formatBytes } from '../lib/utils';
+import { toast } from '../lib/toast';
 import { useTranslation } from '../i18n/I18nContext';
 import {
   Box, Typography, TextField, InputAdornment, Table, TableBody, TableCell,
-  TableContainer, TableHead, TableRow, Chip, Tooltip, CircularProgress,
+  TableContainer, TableHead, TableRow, Chip, Tooltip, CircularProgress, IconButton,
 } from '@mui/material';
 import { alpha } from '@mui/material/styles';
 
@@ -24,15 +26,6 @@ interface ConnInfo {
   bytes_down: number;
 }
 
-const formatBytes = (n: number): string => {
-  if (!Number.isFinite(n) || n <= 0) return '0 B';
-  const units = ['B', 'KiB', 'MiB', 'GiB'];
-  let v = n;
-  let i = 0;
-  while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
-  return `${v >= 100 ? v.toFixed(0) : v.toFixed(1)} ${units[i]}`;
-};
-
 const formatAge = (startedAt: string, now: number, t: (k: string, params?: Record<string, string | number>) => string): string => {
   const start = Date.parse(startedAt);
   if (Number.isNaN(start)) return '—';
@@ -50,6 +43,7 @@ const Connections: React.FC = () => {
   const deferredSearch = useDeferredValue(search);
   const [now, setNow] = useState(Date.now());
   const [copiedId, setCopiedId] = useState<number | null>(null);
+  const [closingId, setClosingId] = useState<number | null>(null);
 
   const fetchConns = useCallback(async () => {
     try {
@@ -82,6 +76,24 @@ const Connections: React.FC = () => {
     }).catch(() => {});
   };
 
+  const closeConnection = async (c: ConnInfo) => {
+    if (closingId !== null) return;
+    setClosingId(c.id);
+    try {
+      const ok = await CloseConnection(c.id);
+      if (ok) {
+        toast.success(t('connections.close_success'));
+      } else {
+        toast.error(t('connections.close_failed'));
+      }
+    } catch {
+      toast.error(t('connections.close_failed'));
+    } finally {
+      setClosingId(null);
+      void fetchConns();
+    }
+  };
+
   const totalUp = conns.reduce((s, c) => s + (c.bytes_up || 0), 0);
   const totalDown = conns.reduce((s, c) => s + (c.bytes_down || 0), 0);
 
@@ -97,7 +109,7 @@ const Connections: React.FC = () => {
         />
         {conns.length > 0 && (
           <Typography variant="body2" color="text.secondary" sx={{ fontVariantNumeric: 'tabular-nums' }}>
-            ↑ {formatBytes(totalUp)} · ↓ {formatBytes(totalDown)}
+            ↑ {formatBytes(totalUp, true)} · ↓ {formatBytes(totalDown, true)}
           </Typography>
         )}
         <Box sx={{ flexGrow: 1 }} />
@@ -140,7 +152,7 @@ const Connections: React.FC = () => {
                 <TableCell align="right">{t('connections.col_down')}</TableCell>
                 <TableCell align="right">{t('connections.col_age')}</TableCell>
                 <TableCell>{t('connections.col_state')}</TableCell>
-                <TableCell padding="checkbox" aria-label={t('connections.copy_detail')} />
+                <TableCell padding="checkbox" aria-label={t('connections.actions')} />
               </TableRow>
             </TableHead>
             <TableBody>
@@ -154,8 +166,8 @@ const Connections: React.FC = () => {
                   </TableCell>
                   <TableCell>{c.rule || '—'}</TableCell>
                   <TableCell>{c.mode || '—'}</TableCell>
-                  <TableCell align="right" sx={{ fontVariantNumeric: 'tabular-nums' }}>{formatBytes(c.bytes_up)}</TableCell>
-                  <TableCell align="right" sx={{ fontVariantNumeric: 'tabular-nums' }}>{formatBytes(c.bytes_down)}</TableCell>
+                  <TableCell align="right" sx={{ fontVariantNumeric: 'tabular-nums' }}>{formatBytes(c.bytes_up, true)}</TableCell>
+                  <TableCell align="right" sx={{ fontVariantNumeric: 'tabular-nums' }}>{formatBytes(c.bytes_down, true)}</TableCell>
                   <TableCell align="right" sx={{ fontVariantNumeric: 'tabular-nums' }}>{formatAge(c.started_at, now, t)}</TableCell>
                   <TableCell>
                     <Chip
@@ -167,19 +179,34 @@ const Connections: React.FC = () => {
                     />
                   </TableCell>
                   <TableCell padding="checkbox">
-                    <Tooltip title={t('connections.copy_detail')}>
-                      <Box
-                        component="span"
-                        role="button"
-                        tabIndex={0}
-                        aria-label={t('connections.copy_detail')}
-                        onClick={() => copyDetail(c)}
-                        onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') copyDetail(c); }}
-                        sx={{ cursor: 'pointer', display: 'inline-flex', color: copiedId === c.id ? 'success.main' : 'text.secondary', '&:hover': { color: 'primary.main' } }}
-                      >
-                        <Copy size={15} aria-hidden />
-                      </Box>
-                    </Tooltip>
+                    <Box sx={{ display: 'inline-flex', alignItems: 'center', gap: 0.5 }}>
+                      <Tooltip title={t('connections.copy_detail')}>
+                        <Box
+                          component="span"
+                          role="button"
+                          tabIndex={0}
+                          aria-label={t('connections.copy_detail')}
+                          onClick={() => copyDetail(c)}
+                          onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') copyDetail(c); }}
+                          sx={{ cursor: 'pointer', display: 'inline-flex', color: copiedId === c.id ? 'success.main' : 'text.secondary', '&:hover': { color: 'primary.main' } }}
+                        >
+                          <Copy size={15} aria-hidden />
+                        </Box>
+                      </Tooltip>
+                      <Tooltip title={t('connections.close')}>
+                        <span>
+                          <IconButton
+                            size="small"
+                            aria-label={t('connections.close_aria', { host: c.host || c.dst_addr || '' })}
+                            disabled={closingId === c.id}
+                            onClick={() => { void closeConnection(c); }}
+                            sx={{ color: 'text.secondary', '&:hover': { color: 'primary.main' } }}
+                          >
+                            {closingId === c.id ? <CircularProgress size={15} /> : <Stop size={15} aria-hidden />}
+                          </IconButton>
+                        </span>
+                      </Tooltip>
+                    </Box>
                   </TableCell>
                 </TableRow>
               ))}

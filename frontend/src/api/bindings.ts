@@ -153,6 +153,7 @@ export const GetRecentLogs = (limit: number) => appCall('GetRecentLogs', limit);
 
 // Live connection viewer
 export const GetActiveConnections = () => appCall('GetActiveConnections');
+export const CloseConnection = (id: number) => appCall('CloseConnection', id);
 
 // Rule match explanation (simulated, same pipeline as live matching)
 export const ExplainMatch = (host: string, process: string) => appCall('ExplainMatch', host, process);
@@ -245,6 +246,7 @@ export const GetPendingUpdate = () => appCall('GetPendingUpdate');
 // Previous app version when this launch is the first after an update ("" otherwise)
 export const GetPostUpdateVersion = () => appCall('GetPostUpdateVersion');
 export const DownloadUpdateAsset = (url: string) => appCall('DownloadUpdateAsset', url);
+export const CancelUpdateDownload = (assetName: string) => appCall('CancelUpdateDownload', assetName);
 export const InstallUpdateAsset = (localPath: string) => appCall('InstallUpdateAsset', localPath);
 export const OpenURL = (url: string) => appCall('OpenURL', url);
 

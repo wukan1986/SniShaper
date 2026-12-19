@@ -3,9 +3,36 @@
 package app
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
+
+func TestLinuxUpdateStageKeepsDownloadedArchive(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp)
+
+	downloadDir := filepath.Join(tmp, "snishaper-update")
+	if err := os.MkdirAll(downloadDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	archive := filepath.Join(downloadDir, "bundle.tar.gz")
+	if err := os.WriteFile(archive, []byte("bundle"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	base, _, err := prepareLinuxUpdateStage()
+	if err != nil {
+		t.Fatalf("prepareLinuxUpdateStage: %v", err)
+	}
+	if base == downloadDir {
+		t.Fatal("applier staging dir must differ from the download dir")
+	}
+	if _, err := os.Stat(archive); err != nil {
+		t.Fatalf("staging removed the downloaded archive before extraction: %v", err)
+	}
+}
 
 func TestShQuote(t *testing.T) {
 	if got := shQuote(`/opt/SniShaper's dir`); got != `'/opt/SniShaper'\''s dir'` {
@@ -25,7 +52,7 @@ func TestBuildUpdateApplyScriptQuotesPaths(t *testing.T) {
 	if !strings.Contains(script, "4242") {
 		t.Fatal("pid missing from apply script")
 	}
-	for _, want := range []string{"kill -0 4242", "cp -a", "--startup", "rm -rf"} {
+	for _, want := range []string{"kill -0 4242", "tar -cf", "tar -xf", "--startup", "rm -rf"} {
 		if !strings.Contains(script, want) {
 			t.Fatalf("apply script missing %q", want)
 		}

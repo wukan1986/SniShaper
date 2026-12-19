@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import {
   Plus, Search, Filter, Edit, ExternalLink, Delete, Activity, Bolt, RefreshCcw, X, History, Monitor, Shield
 } from '../lib/icons';
@@ -13,22 +13,48 @@ import {
 import { alpha } from '@mui/material/styles';
 import Modal from '../components/Modal';
 
-// 差异表格的值格式化：数组拼接、布尔转字符串、空值占位（issue #238）。
+// 差异表格的值格式化：数组拼接、对象 JSON 化（如 frag 分片参数）、布尔转
+// 字符串、空值占位（issues #238 #246）。
 const formatDiffValue = (value: any): string => {
   if (value === null || value === undefined) return '—';
   if (Array.isArray(value)) return value.length > 0 ? value.join(', ') : '—';
+  if (typeof value === 'object') return JSON.stringify(value);
   if (typeof value === 'boolean') return value ? 'true' : 'false';
   return String(value);
 };
 import RuleForm from '../components/RuleForm';
 import { toast } from '../lib/toast';
 import { useTranslation } from '../i18n/I18nContext';
+import { loadViewState, saveViewState } from '../lib/pageViewState';
+import { getRulesDefaultGroup } from '../lib/userPreferences';
 
 const FILTER_MODES = ['ALL', 'MITM', 'TLS-RF', 'QUIC', 'TRANSPARENT', 'MIGRATION'] as const;
 type FilterMode = typeof FILTER_MODES[number];
 
 const SOURCE_FILTERS = ['all', 'default', 'override', 'user'] as const;
 type SourceFilter = typeof SOURCE_FILTERS[number];
+
+const VIEW_STATE_KEY = '/rules';
+
+interface RulesViewState {
+  filterMode: FilterMode;
+  sourceFilter: SourceFilter;
+  search: string;
+}
+
+const loadRulesViewState = (): RulesViewState => {
+  const defaults: RulesViewState = {
+    filterMode: 'ALL',
+    sourceFilter: getRulesDefaultGroup() as SourceFilter,
+    search: '',
+  };
+  const saved = loadViewState(VIEW_STATE_KEY, defaults);
+  return {
+    filterMode: (FILTER_MODES as readonly string[]).includes(saved.filterMode) ? saved.filterMode : defaults.filterMode,
+    sourceFilter: (SOURCE_FILTERS as readonly string[]).includes(saved.sourceFilter) ? saved.sourceFilter : defaults.sourceFilter,
+    search: typeof saved.search === 'string' ? saved.search : defaults.search,
+  };
+};
 
 const normalizeMode = (value: unknown) => String(value || '').trim().toLowerCase();
 
@@ -168,11 +194,16 @@ const RuleItem: React.FC<{ group: any; layer?: string; onEdit: (group: any) => v
   };
 
   const getEffectiveUpstream = (group: any) => {
+    const upstreams = Array.isArray(group.upstreams)
+      ? group.upstreams.map((item: any) => String(item).trim()).filter(Boolean)
+      : [];
+    if (upstreams.length > 0) return upstreams.join(', ');
     const upstream = String(group.upstream || '').trim();
     if (upstream && upstream.toUpperCase() !== 'DIRECT') return upstream;
     const pool = String(group.ip_pool || '').trim();
     if (pool) return t('rules.display.ip_pool_name', { name: pool });
     if (group.use_cf_pool) return t('rules.display.cf_ip_pool');
+    if (String(group.dns_mode || '') === 'system') return t('rules.dns_options.system');
     return t('rules.display.doh_dynamic');
   };
 
@@ -242,11 +273,12 @@ const RuleItem: React.FC<{ group: any; layer?: string; onEdit: (group: any) => v
 
 const Rules: React.FC = () => {
   const { t } = useTranslation();
+  const initialViewState = useMemo(loadRulesViewState, []);
   const [groups, setGroups] = useState<any[]>([]);
   const [layerInfo, setLayerInfo] = useState<any>({});
-  const [search, setSearch] = useState('');
-  const [filterMode, setFilterMode] = useState<FilterMode>('ALL'); // Explicit generic type
-  const [sourceFilter, setSourceFilter] = useState<SourceFilter>('all');
+  const [search, setSearch] = useState(initialViewState.search);
+  const [filterMode, setFilterMode] = useState<FilterMode>(initialViewState.filterMode);
+  const [sourceFilter, setSourceFilter] = useState<SourceFilter>(initialViewState.sourceFilter);
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [editingGroup, setEditingGroup] = useState<any>(null);
   const [pendingDeleteGroup, setPendingDeleteGroup] = useState<any>(null);
@@ -277,6 +309,10 @@ const Rules: React.FC = () => {
     const unlisten = EventsOn('app:rules_changed', () => { loadData(); });
     return () => { if (unlisten) unlisten(); };
   }, []);
+
+  useEffect(() => {
+    saveViewState(VIEW_STATE_KEY, { filterMode, sourceFilter, search });
+  }, [filterMode, sourceFilter, search]);
 
   const handleAdd = () => { setEditingGroup(null); setIsModalOpen(true); };
 

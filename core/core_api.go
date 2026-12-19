@@ -16,8 +16,8 @@ import (
 	"sync"
 	"time"
 
-	"snishaper/common"
 	"github.com/SnishaperTeam/snishaper-core/proxy"
+	"snishaper/common"
 )
 
 const coreRPCAddr = "127.0.0.1:18933"
@@ -31,7 +31,13 @@ const (
 	maxRPCTokenLen = 128
 )
 
-var coreRPCToken string
+var (
+	coreRPCToken string
+	// coreTokenErr is set when the RPC token could not be generated from a
+	// cryptographic source. A time-based fallback would be guessable while
+	// guarding an elevated core, so core startup fails closed instead.
+	coreTokenErr error
+)
 
 // tokenMatches 常数时间比较 RPC token：短路比较会把前缀匹配长度泄露给
 // 能反复探测固定 RPC 端口的本地进程。
@@ -41,11 +47,11 @@ func tokenMatches(token string) bool {
 
 func init() {
 	b := make([]byte, 16)
-	if _, err := rand.Read(b); err == nil {
-		coreRPCToken = hex.EncodeToString(b)
-	} else {
-		coreRPCToken = fmt.Sprintf("%d", time.Now().UnixNano())
+	if _, err := rand.Read(b); err != nil {
+		coreTokenErr = fmt.Errorf("failed to generate core RPC token: %w", err)
+		return
 	}
+	coreRPCToken = hex.EncodeToString(b)
 }
 
 type coreService struct {
@@ -92,6 +98,10 @@ type SetModeArgs struct {
 	Mode string
 }
 
+type ConnectionArgs struct {
+	ID uint64
+}
+
 type ActiveConnectionsReply struct {
 	Connections []proxy.ConnInfo
 }
@@ -117,7 +127,7 @@ func (s *coreService) GetInfo(_ EmptyArgs, reply *CoreInfoReply) error {
 	reply.PID = os.Getpid()
 	reply.Executable = s.runtime.execPath
 	reply.Elevated = isProcessElevated()
-	
+
 	info, err := os.Stat(s.runtime.execPath)
 	if err == nil {
 		reply.ModTime = info.ModTime().UnixNano()
@@ -138,6 +148,12 @@ func (s *coreService) ReloadCertificate(_ EmptyArgs, _ *EmptyArgs) error {
 func (s *coreService) Shutdown(args AuthArgs, _ *EmptyArgs) error {
 	if !tokenMatches(args.Token) {
 		return errors.New("shutdown rejected: invalid token")
+	}
+	// Teardown finishes before the RPC returns. The client uses a failed Ping
+	// as the signal that the old core is gone, so a second core must not start
+	// while the first one still owns the TUN device.
+	if s.runtime != nil {
+		s.runtime.shutdown()
 	}
 	if s.stop != nil {
 		s.stop()
@@ -164,35 +180,19 @@ func (s *coreService) GetStats(_ EmptyArgs, reply *StatsReply) error {
 }
 
 func (s *coreService) StartTUN(_ EmptyArgs, _ *EmptyArgs) error {
-	go func() {
-		defer func() {
-			if r := recover(); r != nil {
-				s.runtime.failTUNStart(fmt.Errorf("core StartTUN panic: %v", r))
-			}
-		}()
-		if err := s.runtime.startTUN(); err != nil {
-			s.runtime.appendLog("[core] StartTUN failed: " + err.Error())
-		}
-	}()
-	return nil
+	err := s.runtime.startTUN()
+	if err != nil {
+		s.runtime.appendLog("[core] StartTUN failed: " + err.Error())
+	}
+	return err
 }
 
 func (s *coreService) StopTUN(_ EmptyArgs, _ *EmptyArgs) error {
-	go func() {
-		// StopTUN 与 StartTUN 一样需要 recover：释放路径要动 Wintun 设备与
-		// gvisor 栈，两者都可能 panic，缺了保护会连带整个 core 子进程退出，
-		// 表现为 GUI 侧所有 RPC 一起断连。
-		defer func() {
-			if rec := recover(); rec != nil {
-				s.runtime.appendLog("[core] StopTUN panic: " + fmt.Sprint(rec))
-				s.runtime.appendLog(string(debug.Stack()))
-			}
-		}()
-		if err := s.runtime.stopTUN(); err != nil {
-			s.runtime.appendLog("[core] StopTUN failed: " + err.Error())
-		}
-	}()
-	return nil
+	err := s.runtime.stopTUN()
+	if err != nil {
+		s.runtime.appendLog("[core] StopTUN failed: " + err.Error())
+	}
+	return err
 }
 
 func (s *coreService) GetTUNStatus(_ EmptyArgs, reply *TUNStatusReply) error {
@@ -240,6 +240,14 @@ func (s *coreService) GetActiveConnections(_ EmptyArgs, reply *ActiveConnections
 	return nil
 }
 
+// CloseConnection 关闭指定 ID 的活动连接。入口的 verifyHandshake 已按
+// token 隔离调用方，因此与其余 RPC 一样不会被本地无 token 进程驱动。
+// 返回值表示是否找到并关闭了该连接。
+func (s *coreService) CloseConnection(args ConnectionArgs, reply *BoolReply) error {
+	reply.Value = s.runtime.proxyServer.CloseConnection(args.ID)
+	return nil
+}
+
 func (s *coreService) SetProxyMode(args SetModeArgs, _ *EmptyArgs) error {
 	return s.runtime.proxyServer.SetMode(args.Mode)
 }
@@ -275,6 +283,10 @@ func verifyHandshake(conn net.Conn) bool {
 
 // RunCoreMain starts the core RPC server. Called from main when --core flag is present.
 func RunCoreMain() error {
+	if coreTokenErr != nil {
+		return coreTokenErr
+	}
+
 	// The core hosts the proxy, and its stderr goes nowhere when the desktop app
 	// spawned it, so a fatal error would be lost: write crash reports to a file.
 	if execPath, err := os.Executable(); err == nil {

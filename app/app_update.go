@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -659,16 +660,18 @@ func resolveChannelRelease(releases []githubRelease, channel string) *githubRele
 }
 
 func releaseRank(rel githubRelease) int {
-	if !rel.Prerelease {
-		return 3
-	}
+	// Rank strictly from the tag: GitHub's Prerelease checkbox is not a
+	// security boundary and may be unchecked on a beta/rc tag, which would
+	// otherwise let a pre-release ship to stable-channel users.
 	switch channelFromTag(rel.TagName) {
 	case "rc":
 		return 2
 	case "beta":
 		return 1
-	default:
+	case "alpha":
 		return 0
+	default:
+		return 3
 	}
 }
 
@@ -719,6 +722,13 @@ func isCLIAsset(lower string) bool {
 	return strings.HasPrefix(lower, "snishaper-cli-")
 }
 
+// looksLikeInstallerAsset is a conservative check for the release installer
+// (e.g. Snishaper-1.31.0-x64Setup.exe). An arbitrary .exe is never promoted
+// to the installer slot just because of its extension.
+func looksLikeInstallerAsset(lower string) bool {
+	return strings.Contains(lower, "setup") || strings.Contains(lower, "installer")
+}
+
 // assetMatchesRuntime keeps only the packages the running process can install:
 // same OS, same architecture, and the flavour of this binary. The signed MSIX
 // bundle (dongle.*.zip / dongle.*.7z) is dropped as well, since it carries no
@@ -746,6 +756,12 @@ func filterUpdateAssets(assets []githubAsset) []ReleaseAsset {
 		var kind string
 		switch {
 		case strings.HasSuffix(lower, ".exe"):
+			// A bare .exe is not evidence of an installer (it could be a
+			// helper binary or an unrelated upload). Only installer-named
+			// assets may take the rank-0 slot that becomes DownloadURL.
+			if !looksLikeInstallerAsset(lower) {
+				continue
+			}
 			kind = "exe"
 		case strings.HasSuffix(lower, ".zip"):
 			// Portable bundle in the format every supported Windows version
@@ -937,6 +953,22 @@ func (a *App) DownloadUpdateAsset(assetURL string) (DownloadResult, error) {
 	if fileName == "." || fileName == "/" || fileName == "" {
 		fileName = "snishaper-update.bin"
 	}
+	// Register a task-scoped cancel so the frontend download dock can abort
+	// this download mid-flight (CancelUpdateDownload).
+	dlCtx, cancel := context.WithCancel(a.ctx)
+	a.activeDownloadsMu.Lock()
+	if a.activeDownloads == nil {
+		a.activeDownloads = make(map[string]context.CancelFunc)
+	}
+	a.activeDownloads[fileName] = cancel
+	a.activeDownloadsMu.Unlock()
+	defer func() {
+		a.activeDownloadsMu.Lock()
+		delete(a.activeDownloads, fileName)
+		a.activeDownloadsMu.Unlock()
+		cancel()
+	}()
+
 	dir := filepath.Join(os.TempDir(), "snishaper-update")
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return DownloadResult{}, err
@@ -945,7 +977,15 @@ func (a *App) DownloadUpdateAsset(assetURL string) (DownloadResult, error) {
 	urls := buildDownloadURLs(assetURL, a.downloadSourceEntries(sourcePurposeRelease))
 	var lastErr error
 	for _, u := range urls {
-		if err := a.downloadFileWithProgress(u, dest, fileName); err != nil {
+		if dlCtx.Err() != nil {
+			return DownloadResult{}, dlCtx.Err()
+		}
+		if err := a.downloadFileWithProgress(dlCtx, u, dest, fileName); err != nil {
+			// A cancelled task must abort the whole mirror loop, not fall
+			// through to the next source.
+			if dlCtx.Err() != nil {
+				return DownloadResult{}, dlCtx.Err()
+			}
 			lastErr = err
 			a.appendLog("[update] Download attempt failed: " + u + " -> " + err.Error())
 			continue
@@ -969,6 +1009,19 @@ func (a *App) DownloadUpdateAsset(assetURL string) (DownloadResult, error) {
 		return DownloadResult{LocalPath: dest, Size: fileSize(dest)}, nil
 	}
 	return DownloadResult{}, lastErr
+}
+
+// CancelUpdateDownload aborts the in-flight update download for the given
+// asset file name; the blocked DownloadUpdateAsset call returns an error.
+func (a *App) CancelUpdateDownload(assetName string) error {
+	a.activeDownloadsMu.Lock()
+	defer a.activeDownloadsMu.Unlock()
+	cancel, ok := a.activeDownloads[assetName]
+	if !ok {
+		return fmt.Errorf("no active download for %s", assetName)
+	}
+	cancel()
+	return nil
 }
 
 const (
@@ -1088,9 +1141,9 @@ func (p *downloadProgress) finish(written int64) {
 	a.emitDownloadProgress(name, received, total, 0)
 }
 
-func (a *App) downloadFileWithProgress(url, dest, name string) error {
-	if a.ctx.Err() != nil {
-		return a.ctx.Err()
+func (a *App) downloadFileWithProgress(ctx context.Context, url, dest, name string) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
 	transport := &http.Transport{
 		Proxy:                 sysproxy.UpstreamProxyFunc(),
@@ -1119,7 +1172,7 @@ func (a *App) downloadFileWithProgress(url, dest, name string) error {
 		},
 	}
 
-	f, err := download.OpenContext(a.ctx, url, options)
+	f, err := download.OpenContext(ctx, url, options)
 	if err != nil {
 		return err
 	}
@@ -1157,7 +1210,7 @@ func (a *App) emitDownloadProgress(name string, received, total int64, speed flo
 		percent = float64(received) / float64(total) * 100
 	}
 	a.invokeAsync(func() {
-		if !a.hasUI() || a.shouldQuit {
+		if !a.hasUI() || a.ShouldQuit() {
 			return
 		}
 		a.emitEvent("update:download_progress", map[string]interface{}{

@@ -18,6 +18,8 @@ import { AddSiteGroup, UpdateSiteGroup, GetECHProfiles, GetNAT64Profiles, GetIPP
 import { useTranslation } from '../i18n/I18nContext';
 import { SettingsCtx } from '../App';
 import { toast } from '../lib/toast';
+import { uniqueIPEntries } from '../lib/utils';
+import { splitListInput, joinListInput } from '../lib/utils';
 
 interface RuleFormProps {
   initialData?: any;
@@ -121,6 +123,14 @@ const RuleForm: React.FC<RuleFormProps> = ({ initialData, onSuccess, onCancel })
     { id: 'ipv6_only', label: t('rules.dns_options.ipv6_only'), desc: t('rules.dns_options.ipv6_only') }
   ];
 
+  const SNI_POLICY_OPTIONS = [
+    { id: '', labelKey: 'rules.form.sni_policy_default', descKey: 'rules.form.sni_policy_default_desc' },
+    { id: 'none', labelKey: 'rules.form.sni_policy_none', descKey: 'rules.form.sni_policy_none_desc' },
+    { id: 'original', labelKey: 'rules.form.sni_policy_original', descKey: 'rules.form.sni_policy_original_desc' },
+    { id: 'fake', labelKey: 'rules.form.sni_policy_fake', descKey: 'rules.form.sni_policy_fake_desc' },
+    { id: 'upstream', labelKey: 'rules.form.sni_policy_upstream', descKey: 'rules.form.sni_policy_upstream_desc' }
+  ];
+
   const CERT_VERIFY_MODES = [
     { id: 'strict_real', label: t('dns.modes.strict'), desc: t('dns.mode_descs.strict') },
     { id: 'allow_names', label: t('dns.modes.names'), desc: t('dns.mode_descs.names') },
@@ -136,9 +146,11 @@ const RuleForm: React.FC<RuleFormProps> = ({ initialData, onSuccess, onCancel })
     website: '',
     mode: 'mitm',
     upstream: '',
+    upstreams: [] as string[],
     domains: [] as string[],
     process: '',
     dns_mode: '',
+    sni_policy: '',
     sni_fake: '',
     enabled: true,
     ech_enabled: false,
@@ -158,6 +170,7 @@ const RuleForm: React.FC<RuleFormProps> = ({ initialData, onSuccess, onCancel })
   });
   const [domainInput, setDomainInput] = useState('');
   const [domainFilter, setDomainFilter] = useState('');
+  const [upstreamsText, setUpstreamsText] = useState('');
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [echProfiles, setEchProfiles] = useState<any[]>([]);
   const [nat64Profiles, setNat64Profiles] = useState<any[]>([]);
@@ -178,11 +191,19 @@ const RuleForm: React.FC<RuleFormProps> = ({ initialData, onSuccess, onCancel })
         data.upstream = '';
       }
       data.cert_verify = normalizeCertVerify(data.cert_verify);
+      const upstreams = Array.isArray(data.upstreams) ? data.upstreams.map(String) : [];
+      const legacy = String(data.upstream || '').trim();
+      if (legacy && legacy.toUpperCase() !== 'DIRECT' && !upstreams.includes(legacy)) {
+        upstreams.unshift(legacy);
+      }
+      data.upstreams = upstreams;
       data.nat64_enabled = Boolean(data.nat64_enabled);
       data.nat64_profile_id = String(data.nat64_profile_id || '');
       data.ip_pool = String(data.ip_pool || '');
+      data.sni_policy = String(data.sni_policy || '');
       data.process = String(data.process || '');
       setFormData(data);
+      setUpstreamsText(upstreams.join('\n'));
       setFrag(fragFromBackend(data.frag));
       setQuic(quicFromBackend(data.quic));
       setDomainFilter('');
@@ -211,9 +232,8 @@ const RuleForm: React.FC<RuleFormProps> = ({ initialData, onSuccess, onCancel })
     const payload = {
       ...formData,
       cert_verify: normalizeCertVerify(formData.cert_verify),
-      upstream: String(formData.upstream || '').trim().toUpperCase() === 'DIRECT'
-        ? ''
-        : String(formData.upstream || '').trim(),
+      upstream: '',
+      upstreams: splitListInput(upstreamsText),
       frag: currentMode === 'tls-rf' ? buildFragPayload() : null,
       quic: buildQuicPayload()
     };
@@ -307,14 +327,6 @@ const RuleForm: React.FC<RuleFormProps> = ({ initialData, onSuccess, onCancel })
     });
     return payload;
   };
-
-  const splitListInput = (value: string) =>
-    value
-      .split(/[\n,;]+/)
-      .map((item) => item.trim())
-      .filter(Boolean);
-
-  const joinListInput = (items: string[] | undefined) => (items || []).join('\n');
 
   const inputRootSx = {
     bgcolor: 'action.hover',
@@ -490,17 +502,6 @@ const RuleForm: React.FC<RuleFormProps> = ({ initialData, onSuccess, onCancel })
         <Box sx={{ display: 'flex', flexDirection: 'column', gap: 3, pt: 1 }}>
           <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', md: '1fr 1fr' }, gap: 3 }}>
             <Box sx={{ display: 'flex', flexDirection: 'column', gap: 0.75 }}>
-              <Typography variant="caption" sx={sectionLabelSx}>{t('rules.form.upstream')}</Typography>
-              <TextField
-                type="text"
-                size="small"
-                value={formData.upstream}
-                onChange={(e) => setFormData({ ...formData, upstream: e.target.value })}
-                placeholder={t('rules.form.upstream_placeholder')}
-                sx={inputSx}
-              />
-            </Box>
-            <Box sx={{ display: 'flex', flexDirection: 'column', gap: 0.75 }}>
               <Typography variant="caption" sx={sectionLabelSx}>{t('rules.form.dns_policy')}</Typography>
               <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', sm: '1fr 1fr' }, gap: 1 }}>
                 {DNS_OPTIONS.map((option) => {
@@ -519,6 +520,20 @@ const RuleForm: React.FC<RuleFormProps> = ({ initialData, onSuccess, onCancel })
           </Box>
 
           <Box sx={{ display: 'flex', flexDirection: 'column', gap: 0.75 }}>
+            <Typography variant="caption" sx={sectionLabelSx}>{t('rules.form.upstreams')}</Typography>
+            <TextField
+              type="text"
+              multiline
+              minRows={2}
+              size="small"
+              value={upstreamsText}
+              onChange={(e) => setUpstreamsText(e.target.value)}
+              placeholder={t('rules.form.upstreams_placeholder')}
+              sx={inputSx}
+            />
+          </Box>
+
+          <Box sx={{ display: 'flex', flexDirection: 'column', gap: 0.75 }}>
             <Typography variant="caption" sx={sectionLabelSx}>{t('rules.form.process')}</Typography>
             <TextField
               type="text"
@@ -533,17 +548,38 @@ const RuleForm: React.FC<RuleFormProps> = ({ initialData, onSuccess, onCancel })
 
           <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', md: '1fr 1fr' }, gap: 3 }}>
             {showSniFake && (
-              <Box sx={{ display: 'flex', flexDirection: 'column', gap: 0.75 }}>
-                <Typography variant="caption" sx={sectionLabelSx}>{t('dns.sni_fake')}</Typography>
-                <TextField
-                  type="text"
-                  size="small"
-                  value={formData.sni_fake}
-                  onChange={(e) => setFormData({ ...formData, sni_fake: e.target.value })}
-                  placeholder={t('rules.form.placeholder_mapped')}
-                  sx={inputSx}
-                />
-              </Box>
+              <>
+                <Box sx={{ display: 'flex', flexDirection: 'column', gap: 0.75 }}>
+                  <Typography variant="caption" sx={sectionLabelSx}>{t('rules.form.sni_policy')}</Typography>
+                  <Box sx={{ display: 'flex', flexDirection: 'column', gap: 1 }} role="radiogroup" aria-label={t('rules.form.sni_policy')}>
+                    {SNI_POLICY_OPTIONS.map((option) => {
+                      const active = String(formData.sni_policy || '') === option.id;
+                      return (
+                        <Box key={option.id || 'default'} onClick={() => setFormData({ ...formData, sni_policy: option.id })}
+                          sx={cardSx(active, { row: true, inactiveBg: 'action.hover' })}
+                          role="radio" aria-checked={active} aria-label={t(option.labelKey)}>
+                          <Box sx={{ display: 'flex', flexDirection: 'column', gap: 0.5, minWidth: 0 }}>
+                            <Typography variant="caption" sx={{ fontWeight: 900, letterSpacing: '0.05em' }}>{t(option.labelKey)}</Typography>
+                            <Typography variant="caption" sx={{ fontSize: 10, lineHeight: 1.6, opacity: 0.8 }}>{t(option.descKey)}</Typography>
+                          </Box>
+                        </Box>
+                      );
+                    })}
+                  </Box>
+                </Box>
+                <Box sx={{ display: 'flex', flexDirection: 'column', gap: 0.75 }}>
+                  <Typography variant="caption" sx={sectionLabelSx}>{t('dns.sni_fake')}</Typography>
+                  <TextField
+                    type="text"
+                    size="small"
+                    value={formData.sni_fake || ''}
+                    onChange={(e) => setFormData({ ...formData, sni_fake: e.target.value })}
+                    placeholder={t('rules.form.placeholder_mapped')}
+                    sx={inputSx}
+                  />
+                  <Typography variant="caption" sx={{ fontSize: 10, color: 'text.secondary', lineHeight: 1.5 }}>{t('rules.form.sni_fake_hint')}</Typography>
+                </Box>
+              </>
             )}
             {showEchConfig && (
               <Box sx={{ display: 'flex', flexDirection: 'column', gap: 0.75 }}>
@@ -659,7 +695,7 @@ const RuleForm: React.FC<RuleFormProps> = ({ initialData, onSuccess, onCancel })
                           {pool.name}
                         </Typography>
                         <Typography variant="caption" sx={{ fontSize: 10, color: 'text.secondary' }}>
-                          {t('rules.form.ip_pool_count', { count: (pool.preferred_ips || []).length })}
+                          {t('rules.form.ip_pool_count', { count: uniqueIPEntries(pool.preferred_ips).length })}
                         </Typography>
                       </Box>
                       <Switch size="small" checked={active} />

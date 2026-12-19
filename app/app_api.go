@@ -20,16 +20,16 @@ import (
 	"strings"
 	"time"
 
-	"snishaper/common"
-	"snishaper/core"
-	"snishaper/pkg/sysproxy"
 	"github.com/SnishaperTeam/snishaper-core/certmanager"
 	"github.com/SnishaperTeam/snishaper-core/cfpool"
 	"github.com/SnishaperTeam/snishaper-core/dohresolver"
-	"github.com/SnishaperTeam/snishaper-core/netiface"
 	corelog "github.com/SnishaperTeam/snishaper-core/log"
+	"github.com/SnishaperTeam/snishaper-core/netiface"
 	"github.com/SnishaperTeam/snishaper-core/proxy"
 	"github.com/SnishaperTeam/snishaper-core/subscription"
+	"snishaper/common"
+	"snishaper/core"
+	"snishaper/pkg/sysproxy"
 )
 
 func NewApp() *App {
@@ -109,8 +109,21 @@ func (a *App) StartProxy() error {
 	a.proxyOpMu.Lock()
 	defer a.proxyOpMu.Unlock()
 
+	// shutdown() may have been waiting for this lock; never resurrect the
+	// proxy after teardown has already run.
+	if a.ShouldQuit() {
+		return fmt.Errorf("application is shutting down")
+	}
+
 	if a.core != nil {
 		err := a.core.StartProxy()
+		if err == nil && a.core.IsProxyRunning() {
+			port := a.GetListenPort()
+			if port == 0 {
+				port = 8080
+			}
+			cfpool.SetFetchProxy("http://" + net.JoinHostPort(common.LocalProxyHost(a.GetListenAddress()), strconv.Itoa(port)))
+		}
 		a.UpdateTrayMenu()
 		a.emitFrontendState()
 		return err
@@ -161,6 +174,12 @@ func (a *App) StartProxy() error {
 		_ = a.applySystemProxy(true, availablePort)
 	}
 
+	// 订阅 / CDN 源拉取改走本地代理：bestcf.pages.dev 等源直连被墙，
+	// 直连失败会导致 IP 池为空、规则回落 DNS 解析（issues #244 #245）。
+	if host, port, splitErr := net.SplitHostPort(addr); splitErr == nil {
+		cfpool.SetFetchProxy("http://" + net.JoinHostPort(common.LocalProxyHost(host), port))
+	}
+
 	a.appendLog("[action] StartProxy success")
 	a.emitFrontendState()
 	return nil
@@ -175,6 +194,7 @@ func (a *App) StopProxy() error {
 			_ = a.core.StopTUN()
 		}
 		err := a.core.StopProxy()
+		cfpool.SetFetchProxy("")
 		a.UpdateTrayMenu()
 		a.emitFrontendState()
 		return err
@@ -185,8 +205,10 @@ func (a *App) StopProxy() error {
 	var errs []error
 	status := a.GetSystemProxyStatus()
 	if status.Enabled && a.isManagedSystemProxy(status) {
-		a.appendLog("[info] Disabling system proxy as proxy core is stopping...")
-		if err := a.applySystemProxy(false, 0); err != nil {
+		a.appendLog("[info] Disabling system proxy synchronously as proxy core is stopping...")
+		// The listener is about to die: clear the OS setting before that
+		// happens, otherwise users are left pointing at a dead port.
+		if err := a.applySystemProxySync(false, 0, true); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -194,6 +216,8 @@ func (a *App) StopProxy() error {
 	if err := a.proxyServer.Stop(); err != nil {
 		errs = append(errs, err)
 	}
+	// 代理端口即将不可用，订阅拉取恢复直连，避免指向失效地址。
+	cfpool.SetFetchProxy("")
 
 	a.UpdateTrayMenu()
 	a.emitFrontendState()
@@ -235,14 +259,38 @@ func (a *App) restartProxy() error {
 	a.proxyOpMu.Lock()
 	defer a.proxyOpMu.Unlock()
 
+	if a.ShouldQuit() {
+		return fmt.Errorf("application is shutting down")
+	}
+
 	a.appendLog("[action] restartProxy called")
 
 	if a.core != nil {
+		// TUN binds to the proxy listener: stop it before the restart and
+		// bring it back only if it was running beforehand.
+		tunWasRunning := a.core.GetTUNStatus().Running
+		if tunWasRunning {
+			a.appendLog("[action] restartProxy: stopping TUN before proxy restart")
+			if err := a.core.StopTUN(); err != nil {
+				a.appendLog("[error] restartProxy StopTUN failed: " + err.Error())
+				return err
+			}
+		}
 		if err := a.core.StopProxy(); err != nil {
 			return err
 		}
 		if err := a.core.StartProxy(); err != nil {
 			return err
+		}
+		if tunWasRunning {
+			a.appendLog("[action] restartProxy: restarting TUN after proxy restart")
+			if err := a.core.StartTUN(); err != nil {
+				a.appendLog("[error] restartProxy StartTUN failed: " + err.Error())
+				return err
+			}
+		}
+		if a.IsManagedSystemProxy() {
+			_ = a.applySystemProxy(true, a.GetListenPort())
 		}
 		a.UpdateTrayMenu()
 		a.emitFrontendState()
@@ -255,6 +303,9 @@ func (a *App) restartProxy() error {
 	time.Sleep(100 * time.Millisecond)
 	if err := a.proxyServer.Start(); err != nil {
 		return err
+	}
+	if a.IsManagedSystemProxy() {
+		_ = a.applySystemProxy(true, a.GetListenPort())
 	}
 	a.UpdateTrayMenu()
 	a.emitFrontendState()
@@ -282,6 +333,9 @@ func (a *App) SetListenPort(port int) error {
 		if err := a.restartProxy(); err != nil {
 			a.appendLog("[error] Failed to restart proxy on new port: " + err.Error())
 			return err
+		}
+		if a.IsManagedSystemProxy() {
+			_ = a.applySystemProxy(true, port)
 		}
 	} else {
 		if a.core != nil {
@@ -501,19 +555,39 @@ func (a *App) SetTUNInterface(name string) error {
 	return a.StartTUN()
 }
 
+// tunOperations is the narrow seam the TUN lifecycle uses. Tests replace it
+// with a fake core so lifecycle ordering is asserted without elevation or a
+// real Wintun device. Production uses *core.CoreClient.
+type tunOperations interface {
+	StartTUN() error
+	StopTUN() error
+	GetTUNStatus() proxy.TUNStatus
+	StartLogCapture() error
+}
+
+func (a *App) coreTUN() tunOperations {
+	if a.tunOps != nil {
+		return a.tunOps
+	}
+	return a.core
+}
+
 func (a *App) StartTUN() error {
-	if a.core == nil {
+	tun := a.coreTUN()
+	if tun == nil {
 		return fmt.Errorf("core client not initialized")
 	}
 
 	a.appendLog("[action] StartTUN called")
 
-	// Disable managed system proxy before TUN to avoid port/resource conflicts
+	// The disable must complete before TUN starts: a fire-and-forget write can
+	// be overtaken by the restore goroutine and leave the OS pointing at a
+	// listener that is about to be replaced by the TUN device.
 	status := a.GetSystemProxyStatus()
 	restoreSysProxy := false
 	if status.Enabled && a.isManagedSystemProxy(status) {
 		a.appendLog("[action] StartTUN: disabling managed system proxy before TUN")
-		if err := a.applySystemProxy(false, 0); err != nil {
+		if err := a.applySystemProxySync(false, 0, true); err != nil {
 			a.appendLog("[warn] StartTUN: failed to disable system proxy: " + err.Error())
 		} else {
 			restoreSysProxy = true
@@ -524,42 +598,57 @@ func (a *App) StartTUN() error {
 	captureEnabled := a.IsLogCaptureEnabled()
 
 	a.runSafeAsync("start TUN", func() {
-		err := a.core.StartTUN()
-		if err == nil && captureEnabled {
-			_ = a.core.StartLogCapture()
-		}
-		if err != nil {
-			a.appendLog("[error] StartTUN failed: " + err.Error())
-			// 启动失败必须把系统代理还原回去：此前已为 TUN 关闭，
-			// 若不复原，用户会同时失去 TUN 与系统代理两条通路，表现为彻底断网。
-			// StartTUN 是异步 RPC，此处 err 为 nil 时仍需用实际状态复核。
-			if a.GetTUNStatus().Running {
-				a.restoreSysProxyAfterTUN()
-			} else {
+		succeeded := false
+		// Restoration must run on every exit path, including a panic in the
+		// RPC or the status check. runSafeAsync recovers outside this closure,
+		// so a plain `if err != nil` would skip it and leave the user offline.
+		defer func() {
+			if !succeeded {
 				a.appendLog("[warn] StartTUN: TUN not running, restoring managed system proxy")
 				a.restoreSysProxyAfterTUN()
 			}
+			a.emitFrontendState()
+		}()
+
+		err := tun.StartTUN()
+		if err != nil {
+			a.appendLog("[error] StartTUN failed: " + err.Error())
+			return
 		}
-		a.emitFrontendState()
+		if !tun.GetTUNStatus().Running {
+			a.appendLog("[error] StartTUN returned success but TUN is not running")
+			return
+		}
+		if captureEnabled {
+			_ = tun.StartLogCapture()
+		}
+		succeeded = true
 	})
 	return nil
 }
 
 func (a *App) StopTUN() error {
-	if a.core == nil {
+	tun := a.coreTUN()
+	if tun == nil {
 		return fmt.Errorf("core client not initialized")
 	}
 
-	err := a.core.StopTUN()
+	err := tun.StopTUN()
 	if err != nil {
 		a.appendLog("[error] StopTUN failed: " + err.Error())
+		// Even when the RPC fails, the managed proxy must be restored unless
+		// TUN is still demonstrably up; otherwise shutdown leaves it disabled.
+		if !tun.GetTUNStatus().Running {
+			a.restoreSysProxyAfterTUN()
+		}
+		return err
 	}
 
-	// Restore system proxy if it was disabled for TUN
+	// The StopTUN RPC now completes only after the device and TUN mode are
+	// released, so restoring the system proxy here cannot race teardown.
 	a.restoreSysProxyAfterTUN()
-
 	a.emitFrontendState()
-	return err
+	return nil
 }
 
 func (a *App) setTUNRestoreSysProxy(value bool) {
@@ -580,7 +669,9 @@ func (a *App) restoreSysProxyAfterTUN() {
 	}
 	port := a.GetListenPort()
 	a.appendLog(fmt.Sprintf("[action] restoring managed system proxy on :%d", port))
-	if err := a.applySystemProxy(true, port); err != nil {
+	// Restore synchronously: an untracked goroutine can outlive StopTUN and
+	// shutdown, leaving the user without a proxy after the app exits.
+	if err := a.applySystemProxySync(true, port, true); err != nil {
 		a.appendLog("[error] failed to restore system proxy: " + err.Error())
 	}
 }
@@ -707,8 +798,16 @@ func (a *App) GetActiveConnections() []proxy.ConnInfo {
 	return a.core.GetActiveConnections()
 }
 
+// CloseConnection 关闭 core 中指定 ID 的活动连接；core 进程不可用时返回 false。
+func (a *App) CloseConnection(id uint64) bool {
+	if a.core == nil {
+		return false
+	}
+	return a.core.CloseConnection(id)
+}
+
 // ExplainMatch 用与真实连接完全相同的匹配管线模拟 host 的处理决策
-//（不产生路由事件）。全局模式取运行中的 core；process 为可选的
+// （不产生路由事件）。全局模式取运行中的 core；process 为可选的
 // 进程名（per-app 规则模拟）。
 func (a *App) ExplainMatch(host, process string) proxy.MatchExplanation {
 	return a.ruleManager.ExplainMatch(host, a.GetProxyMode(), process)
@@ -1187,6 +1286,9 @@ func (a *App) UpdateIPPools(pools []proxy.IPPoolConfig) error {
 			go a.RefreshIPPool(pc.Name)
 		}
 	}
+	if a.core != nil {
+		a.core.ReloadIfRunning()
+	}
 	return nil
 }
 
@@ -1256,7 +1358,13 @@ func (a *App) fetchIPPool(name string, force bool) error {
 	a.proxyServer.UpdateIPPool(name, ips)
 	a.proxyServer.SetIPPoolFetchTime(name, time.Now())
 	cfg.PreferredIPs = ips
-	return a.saveIPPoolConfig(*cfg)
+	if err := a.saveIPPoolConfig(*cfg); err != nil {
+		return err
+	}
+	if a.core != nil {
+		a.core.ReloadIfRunning()
+	}
+	return nil
 }
 
 // saveIPPoolConfig upserts a single named pool into the persisted list.
@@ -1515,7 +1623,7 @@ func (a *App) OpenURL(rawURL string) {
 }
 
 func (a *App) QuitApp() {
-	a.shouldQuit = true
+	a.shouldQuit.Store(true)
 	a.shutdown()
 	a.closeMainWindow()
 	a.quitAppUI()

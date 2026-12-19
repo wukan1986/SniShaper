@@ -11,15 +11,16 @@ import (
 	"runtime/debug"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
-	"snishaper/common"
-	"snishaper/core"
 	"github.com/SnishaperTeam/snishaper-core/certmanager"
 	"github.com/SnishaperTeam/snishaper-core/evolution"
 	corelog "github.com/SnishaperTeam/snishaper-core/log"
 	"github.com/SnishaperTeam/snishaper-core/netiface"
 	"github.com/SnishaperTeam/snishaper-core/proxy"
+	"snishaper/common"
+	"snishaper/core"
 )
 
 // UIAdapter is an optional event sink used by headless builds (the CLI /
@@ -33,44 +34,46 @@ type App struct {
 	// GUI-only UI references. Kept as `any` so the headless build (with the
 	// `headless` build tag) never links the wails runtime; the GUI build
 	// accesses them through the typed helpers in app_ui_wails.go.
-	wailsApp     any // *application.App
-	mainWindow   any // *application.WebviewWindow
-	systemTray   any // *application.SystemTray
-	trayMenuV3   any // *application.Menu
-	proxyItemV3  any // *application.MenuItem
+	wailsApp          any // *application.App
+	mainWindow        any // *application.WebviewWindow
+	systemTray        any // *application.SystemTray
+	trayMenuV3        any // *application.Menu
+	proxyItemV3       any // *application.MenuItem
 	systemProxyItemV3 any // *application.MenuItem
 
 	// Headless-only event sink (set via SetUIAdapter in the CLI build).
-	ui          UIAdapter
-	cliMode     bool
+	ui           UIAdapter
+	cliMode      bool
 	silentStdout bool
 
-	proxyServer         *proxy.ProxyServer
-	certManager         *certmanager.CertManager
-	certManagerMu       sync.Mutex // 保护 certManager：GUI 绑定与启动钩子并发初始化
-	ruleManager         *proxy.RuleManager
-	settingsPath        string
-	rulesPath           string
-	evolutionTester     *evolution.Tester
-	evolutionTesterMu   sync.Mutex
-	certPath            string
-	proxyMarkerPath     string
-	logBuffer           *common.RingLogWriter
-	logDir              string
-	logFilePath         string
-	logFile             *os.File
-	logFileMu           sync.Mutex
-	logCaptureMu        sync.RWMutex
-	logCaptureEnabled   bool
-	shouldQuit          bool
-	proxyOpMu           sync.Mutex // lock order: proxyOpMu → systemProxyOpMu (never reverse)
-	systemProxyOpMu     sync.Mutex
-	wg                  sync.WaitGroup
-	ctx                 context.Context
-	cancel              context.CancelFunc
-	launchedAtStartup   bool
-	autoProxyAtStartup  bool
-	recoveryReport      LeftoverSystemProxyReport
+	proxyServer        *proxy.ProxyServer
+	certManager        *certmanager.CertManager
+	certManagerMu      sync.Mutex // 保护 certManager：GUI 绑定与启动钩子并发初始化
+	ruleManager        *proxy.RuleManager
+	settingsPath       string
+	rulesPath          string
+	evolutionTester    *evolution.Tester
+	evolutionTesterMu  sync.Mutex
+	certPath           string
+	proxyMarkerPath    string
+	logBuffer          *common.RingLogWriter
+	logBufferMu        sync.Mutex
+	logDir             string
+	logFilePath        string
+	logFile            *os.File
+	logFileMu          sync.Mutex
+	logCaptureMu       sync.RWMutex
+	logCaptureEnabled  bool
+	shouldQuit         atomic.Bool
+	proxyOpMu          sync.Mutex // lock order: proxyOpMu → systemProxyOpMu (never reverse)
+	systemProxyOpMu    sync.Mutex
+	shutdownOnce       sync.Once
+	wg                 sync.WaitGroup
+	ctx                context.Context
+	cancel             context.CancelFunc
+	launchedAtStartup  bool
+	autoProxyAtStartup bool
+	recoveryReport     LeftoverSystemProxyReport
 	// postUpdatePrevVersion 非空表示本次启动紧跟一次版本更新（.last_version
 	// 标记与当前版本不同），由 GetPostUpdateVersion 暴露给前端提示用户
 	// 从应用内手动更新规则。
@@ -78,9 +81,10 @@ type App struct {
 	// startupMigrationReport 是启动加载配置时产生的迁移/校验报告，
 	// 由 GetLastMigrationReport 暴露给前端展示（无内容时各列表为空）。
 	startupMigrationReport proxy.MigrationReport
-	core                *core.CoreClient
+	core                   *core.CoreClient
+	tunOps                 tunOperations
 	// ifaces 用于 UI 侧网卡列举与配置变更后的缓存失效。
-	ifaces *netiface.Selector
+	ifaces              *netiface.Selector
 	tunSysProxyMu       sync.Mutex // 保护 tunRestoreSysProxy：调用方与 StartTUN 异步 goroutine 并发访问
 	tunRestoreSysProxy  bool
 	pendingShow         bool
@@ -89,11 +93,15 @@ type App struct {
 	pendingUpdateSHA    string // 待安装更新包校验通过的 SHA-256
 	downloadConcurrency int
 	downloadChunkSize   int64
-	sourceRankMu        sync.Mutex
-	sourceRankCache     map[string][]string
-	sourceRankAt        map[string]time.Time
-	rulesWatchMu        sync.Mutex
-	rulesWatchStop      func()
+	// activeDownloads 注册进行中的下载任务（key=资产文件名），供前端
+	// 取消按钮按任务中断下载（右下角下载管理器）。
+	activeDownloadsMu sync.Mutex
+	activeDownloads   map[string]context.CancelFunc
+	sourceRankMu      sync.Mutex
+	sourceRankCache   map[string][]string
+	sourceRankAt      map[string]time.Time
+	rulesWatchMu      sync.Mutex
+	rulesWatchStop    func()
 
 	noticesMu      sync.Mutex
 	noticesPayload *NoticesPayload
@@ -101,7 +109,7 @@ type App struct {
 }
 
 // ShouldQuit returns whether the app should quit.
-func (a *App) ShouldQuit() bool { return a.shouldQuit }
+func (a *App) ShouldQuit() bool { return a.shouldQuit.Load() }
 
 // RunSafeAsync runs a function safely in a goroutine.
 func (a *App) RunSafeAsync(taskName string, fn func()) { a.runSafeAsync(taskName, fn) }
@@ -117,10 +125,17 @@ func (g *gatedLogWriter) Write(p []byte) (n int, err error) {
 	return len(p), nil
 }
 
-func (a *App) setupFileLogger() {
+func (a *App) logWriter() *common.RingLogWriter {
+	a.logBufferMu.Lock()
+	defer a.logBufferMu.Unlock()
 	if a.logBuffer == nil {
 		a.logBuffer = common.NewRingLogWriter(500)
 	}
+	return a.logBuffer
+}
+
+func (a *App) setupFileLogger() {
+	_ = a.logWriter()
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
 	if a.silentStdout {
 		log.SetOutput(&gatedLogWriter{app: a})
@@ -193,10 +208,7 @@ func (a *App) appendLog(message string) {
 		formatted = time.Now().Format("2006/01/02 15:04:05.000000") + " " + trimmed
 	}
 
-	if a.logBuffer == nil {
-		a.logBuffer = common.NewRingLogWriter(500)
-	}
-	a.logBuffer.Write([]byte(formatted + "\n"))
+	a.logWriter().Write([]byte(formatted + "\n"))
 	a.writeLogFile(formatted + "\n")
 }
 
@@ -424,7 +436,7 @@ func (a *App) startRouteEventsPoller() {
 			}
 			for _, e := range events {
 				a.invokeAsync(func() {
-					if !a.hasUI() || a.shouldQuit {
+					if !a.hasUI() || a.ShouldQuit() {
 						return
 					}
 					a.emitEvent("app:route", map[string]interface{}{
@@ -438,9 +450,26 @@ func (a *App) startRouteEventsPoller() {
 }
 
 func (a *App) shutdown() {
+	a.shutdownOnce.Do(a.shutdownResources)
+}
+
+func (a *App) shutdownResources() {
 	a.appendLog("[shutdown] SniShaper shutdown hook entered")
+	// All shutdown entry points (QuitApp, ServiceShutdown, ShutdownCLI) must
+	// look shutting down to async callers: a StartProxy already waiting on
+	// proxyOpMu must not start a fresh proxy after the teardown below.
+	a.shouldQuit.Store(true)
 	a.cancel()
 	a.stopRulesWatcher()
+
+	// Serialize teardown with StartProxy/StopProxy/restartProxy. An
+	// autostart StartProxy that is already in flight must finish before we
+	// stop the resources it started; one that arrives later waits here and
+	// then bails out via ShouldQuit. Lock order is proxyOpMu →
+	// systemProxyOpMu, which applySystemProxySync below respects.
+	// Release before wg.Wait: tracked goroutines (e.g. the autostart retry
+	// loop) take proxyOpMu themselves and would otherwise deadlock.
+	a.proxyOpMu.Lock()
 
 	var errs []string
 
@@ -478,6 +507,8 @@ func (a *App) shutdown() {
 		a.appendLog("[shutdown] Shutting down core...")
 		a.core.ShutdownIfRunning()
 	}
+
+	a.proxyOpMu.Unlock()
 
 	if len(errs) > 0 {
 		log.Printf("[shutdown] Shutdown completed with errors: %s", strings.Join(errs, "; "))
@@ -528,7 +559,7 @@ func (a *App) UpdateTrayMenu() {
 
 	status := a.GetSystemProxyStatus()
 	sysProxyLabel := "系统代理: 关"
-	if status.Enabled {
+	if status.Managed {
 		sysProxyLabel = "系统代理: 开"
 	}
 	if a.systemProxyItemV3 != nil {
@@ -537,7 +568,7 @@ func (a *App) UpdateTrayMenu() {
 }
 
 func (a *App) emitFrontendState() {
-	if a.shouldQuit {
+	if a.ShouldQuit() {
 		return
 	}
 	a.UpdateTrayMenu()
@@ -545,13 +576,13 @@ func (a *App) emitFrontendState() {
 		return
 	}
 	a.invokeAsync(func() {
-		if !a.hasUI() || a.shouldQuit {
+		if !a.hasUI() || a.ShouldQuit() {
 			return
 		}
 		tunStatus := a.GetTUNStatus()
 		a.emitEvent("app:state_changed", map[string]interface{}{
 			"proxyRunning":      a.IsProxyRunning(),
-			"systemProxyActive": a.GetSystemProxyStatus().Enabled,
+			"systemProxyActive": a.GetSystemProxyStatus().Managed,
 			"proxyMode":         a.GetProxyMode(),
 			"tunRunning":        tunStatus.Running,
 			"tunMessage":        tunStatus.Message,
@@ -570,6 +601,7 @@ type CAInstallStatus struct {
 
 type SystemProxyStatus struct {
 	Enabled  bool   `json:"Enabled"`
+	Managed  bool   `json:"Managed"`
 	Server   string `json:"Server"`
 	Override string `json:"Override"`
 }

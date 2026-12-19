@@ -6,9 +6,9 @@ name: build
 #
 #   push(main)                                -> build only
 #   pull_request(opened/synchronize/reopened) -> build + bots (CI always
-#                                                runs; cla.yml only posts
-#                                                a contributor-guidelines
-#                                                hint comment)
+#                                                runs; cla.yml posts a
+#                                                contributor-guidelines
+#                                                hint and gates merging)
 #   workflow_dispatch (manual)                -> build only
 #
 # Bot label writes never re-trigger this workflow (labeled is not a trigger
@@ -614,6 +614,20 @@ jobs:
           go-version-file: go.mod
           cache-dependency-path: go.sum
 
+      # Same narrow compiler cache the build jobs use; without it go vet and
+      # go test recompile the whole tree on every pull request.
+      - name: Cache Go build cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/AppData/Local/go-build
+            ~/.cache/go-build
+            ~/Library/Caches/go-build
+          key: go-build-${{ runner.os }}-test-${{ hashFiles('go.sum') }}
+          restore-keys: |
+            go-build-${{ runner.os }}-test-
+            go-build-${{ runner.os }}-
+
       # main.go embeds all:frontend/dist; vet/test compile the main package,
       # which needs the pattern to match at least one file (contents unused).
       - name: Create frontend/dist placeholder for embed
@@ -640,6 +654,53 @@ jobs:
         working-directory: frontend
         run: npx tsc --noEmit
 
+      - name: Frontend tests
+        working-directory: frontend
+        run: npm test
+
+  # ------------------------------------------------------------------
+  # Race detector on a Linux runner. The lifecycle tests use fake TUN and
+  # system-proxy seams, so they exercise Start/Stop concurrency without a
+  # real Wintun device or elevation. Kept separate from the Windows test job
+  # so the expensive -race build does not run twice.
+  # ------------------------------------------------------------------
+  race:
+    name: race
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+
+      - name: Install Linux GUI dependencies (GTK4 / WebKitGTK)
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          sudo tee /etc/apt/apt.conf.d/99-ci-timeout <<'EOF'
+          Acquire::Retries "0";
+          Acquire::http::Timeout "20";
+          Acquire::https::Timeout "20";
+          DPkg::Lock::Timeout "120";
+          EOF
+          for f in /etc/apt/apt-mirrors.txt /etc/apt/sources.list.d/ubuntu.sources; do
+            if [ -f "$f" ]; then
+              sudo sed -i 's|azure\.archive\.ubuntu\.com|archive.ubuntu.com|g' "$f"
+            fi
+          done
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            libgtk-4-dev libwebkitgtk-6.0-dev
+
+      - name: Create frontend/dist placeholder for embed
+        shell: bash
+        run: mkdir -p frontend/dist && echo placeholder > frontend/dist/index.html
+
+      - name: go test -race
+        run: go test -race -tags with_gvisor ./...
+
   # ------------------------------------------------------------------
   # Stable single-point summary used as the required status check in
   # branch protection ("ci"). Succeeds when every build job succeeded
@@ -648,7 +709,7 @@ jobs:
   # ------------------------------------------------------------------
   ci:
     name: ci
-    needs: [matrix-build, darwin, android, test]
+    needs: [matrix-build, darwin, android, test, race]
     if: always() && !cancelled()
     runs-on: ubuntu-latest
     permissions:
